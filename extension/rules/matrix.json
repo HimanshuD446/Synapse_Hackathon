@@ -6,7 +6,7 @@
     "geolocation":       "Excessive",
     "notifications":     "Conditional",
     "clipboard":         "Excessive",
-    "permissions_query": "Conditional"
+    "permissions_query": "Expected"
   },
   "E-Commerce": {
     "camera":            "Excessive",
@@ -14,7 +14,7 @@
     "geolocation":       "Conditional",
     "notifications":     "Conditional",
     "clipboard":         "Conditional",
-    "permissions_query": "Conditional"
+    "permissions_query": "Expected"
   },
   "Communication": {
     "camera":            "Expected",
@@ -54,7 +54,7 @@
     "geolocation":       "Excessive",
     "notifications":     "Conditional",
     "clipboard":         "Excessive",
-    "permissions_query": "Conditional"
+    "permissions_query": "Expected"
   },
   "Finance/Banking": {
     "camera":            "Conditional",
@@ -78,6 +78,6 @@
     "geolocation":       "Conditional",
     "notifications":     "Conditional",
     "clipboard":         "Conditional",
-    "permissions_query": "Conditional"
+    "permissions_query": "Expected"
   }
 }

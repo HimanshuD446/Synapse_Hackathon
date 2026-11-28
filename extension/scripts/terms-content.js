@@ -10,6 +10,22 @@
   "use strict";
 
   const TERMS_HOST_ID = "permguard-terms-overlay-host";
+  let extensionEnabled = true;
+
+  try {
+    chrome.storage?.local?.get(["extensionEnabled"]).then((res) => {
+      extensionEnabled = res?.extensionEnabled !== false;
+    }).catch(() => {});
+
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === "local" && changes.extensionEnabled) {
+        extensionEnabled = changes.extensionEnabled.newValue !== false;
+        if (!extensionEnabled) {
+          document.getElementById(TERMS_HOST_ID)?.remove();
+        }
+      }
+    });
+  } catch (_) {}
 
   const POLICY_LINK_KEYWORDS = [
     { type: "privacy", regex: /\b(privacy\s*(policy|notice|statement)?|your privacy|data\s*(policy|protection))\b/i, priority: 3 },
@@ -69,16 +85,32 @@
     };
   }
 
+  function isLoginLikePage() {
+    const hostAndPath = `${window.location.hostname || ""}${window.location.pathname || ""}`;
+    const hasAuthUrl = /(?:^|\.)(?:account|accounts|login|signin|auth|sso)\.|\/(?:login|signin|sign-in|log-in|auth|account\/login)\b/i.test(hostAndPath);
+    const hasAuthInput = Boolean(
+      document.querySelector('input[type="password"], input[type="email"], input[autocomplete="username"], form[action*="login" i], form[action*="signin" i]')
+    );
+    return hasAuthUrl || hasAuthInput;
+  }
+
   function scanPageForPolicy() {
     const titleAndUrl = `${document.title || ""} ${window.location.href}`;
     const isPolicyPage = /\b(privacy|terms|conditions|legal|policy|tos)\b/i.test(titleAndUrl);
+    const onLoginScreen = !isPolicyPage && isLoginLikePage();
 
     let inlineText = "";
     for (const selector of INLINE_SELECTORS) {
+      if (onLoginScreen && (selector === "main" || selector === "article" || selector === '[role="dialog"]')) {
+        continue;
+      }
       const el = document.querySelector(selector);
       if (!el) continue;
-      const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
       const hasExplicitMarker = selector === "[data-scopeguard-policy]";
+      if (!hasExplicitMarker && el.querySelector?.('input[type="password"], input[type="email"]')) {
+        continue;
+      }
+      const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
       if (looksLikeActualPolicyText(text, hasExplicitMarker)) {
         inlineText = (el.innerText || el.textContent || "").trim();
         break;
@@ -225,8 +257,8 @@
       if (!chrome.runtime?.id) return;
 
       try {
-        const settings = await chrome.storage.local.get(["scopeguard_auto_prompt"]);
-        if (!settings.scopeguard_auto_prompt) return;
+        const settings = await chrome.storage.local.get(["scopeguard_auto_prompt", "extensionEnabled"]);
+        if (settings.extensionEnabled === false || !settings.scopeguard_auto_prompt) return;
 
         target.checked = false;
         const scan = scanPageForPolicy();

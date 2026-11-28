@@ -12,7 +12,25 @@
 
   let lastClick = null;
   let forwardedCount = 0;
+  let extensionEnabled = true;
   const recentEvents = new Map(); // `${api}|${initiatorUrl}` -> lastSentTimestamp
+
+  try {
+    chrome.storage?.local?.get(["extensionEnabled"]).then((res) => {
+      extensionEnabled = res?.extensionEnabled !== false;
+    }).catch(() => {});
+
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === "local" && changes.extensionEnabled) {
+        const nextEnabled = changes.extensionEnabled.newValue !== false;
+        const wasDisabled = !extensionEnabled;
+        extensionEnabled = nextEnabled;
+        if (wasDisabled && nextEnabled) {
+          reportGrantedPermissions();
+        }
+      }
+    });
+  } catch (_) {}
 
   // ── Click Tracking (capture phase) ─────────────────────────────────
 
@@ -91,8 +109,8 @@
       const payload = event.data.payload;
       if (!payload) return;
 
-      // Guard: skip if extension context was invalidated (no console.warn to keep error card clean)
-      if (!chrome.runtime?.id) {
+      // Guard: skip if extension is paused or context was invalidated
+      if (!chrome.runtime?.id || !extensionEnabled) {
         return;
       }
 
@@ -217,7 +235,7 @@
   }
 
   function notifyLoginAttempt() {
-    if (!isTopHttpFrame() || !chrome.runtime?.id) return;
+    if (!extensionEnabled || !isTopHttpFrame() || !chrome.runtime?.id) return;
     try {
       chrome.runtime
         .sendMessage({
@@ -234,6 +252,7 @@
   document.addEventListener(
     "submit",
     (e) => {
+      if (!extensionEnabled) return;
       const form = e.target;
       if (!form || typeof form.querySelector !== "function") return;
       if (form.querySelector('input[type="password"]')) {
@@ -243,13 +262,37 @@
     true
   );
 
+  function notifyLogoutEvent() {
+    if (!extensionEnabled || !isTopHttpFrame() || !chrome.runtime?.id) return;
+    try {
+      chrome.runtime
+        .sendMessage({
+          type: "PERM_GUARD_LOGOUT_EVENT",
+          origin: window.location.origin,
+          hostname: window.location.hostname,
+          url: window.location.href
+        })
+        .catch(() => {});
+    } catch (_) {}
+  }
+
   document.addEventListener(
     "click",
     (e) => {
+      if (!extensionEnabled) return;
       const target = e.target;
       if (!target || typeof target.closest !== "function") return;
-      const btn = target.closest('button, input[type="submit"], [role="button"]');
+      const btn = target.closest('a, button, input[type="submit"], [role="menuitem"], [role="button"]');
       if (!btn) return;
+
+      const aria = (btn.getAttribute("aria-label") || "").trim();
+      const text = (btn.innerText || btn.textContent || "").trim().slice(0, 40);
+      const href = btn.getAttribute("href") || "";
+      if (LOGOUT_TEXT_RE.test(text) || LOGOUT_TEXT_RE.test(aria) || LOGOUT_HREF_RE.test(href)) {
+        notifyLogoutEvent();
+        return;
+      }
+
       const form = btn.closest("form");
       const pw = form ? form.querySelector('input[type="password"]') : document.querySelector('input[type="password"]');
       if (pw && typeof pw.value === "string" && pw.value.length > 0) {
@@ -262,10 +305,12 @@
   let hygieneRetryScheduled = false;
 
   async function reportGrantedPermissions({ allowFollowUp = true } = {}) {
-    if (!isTopHttpFrame() || !chrome.runtime?.id) return null;
+    if (!extensionEnabled || !isTopHttpFrame() || !chrome.runtime?.id) return null;
 
     const grantedPermissions = [];
+    let checkedPermissionsApi = false;
     if (navigator.permissions && typeof navigator.permissions.query === "function") {
+      checkedPermissionsApi = true;
       const permsToCheck = ["geolocation", "notifications", "camera", "microphone"];
       for (const name of permsToCheck) {
         try {
@@ -291,6 +336,8 @@
             hostname: window.location.hostname,
             url: window.location.href,
             grantedPermissions,
+            checkedPermissionsApi,
+            isFollowUp: !allowFollowUp,
             loginSignals
           })
           .catch(() => null);

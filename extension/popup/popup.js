@@ -1,9 +1,12 @@
-// Permission Guard — Unified 2-Tab Popup Dashboard (Permissions + Terms & Policy)
+// P.R.I.S.M. — Unified 3-Tab Popup Dashboard
 import { renderTermsCard } from "../terms-analyzer/termsCard.js";
 
-const STORAGE_KEY_AUTO_PROMPT = "scopeguard_auto_prompt";
-
 document.addEventListener("DOMContentLoaded", async () => {
+  // ── Master Enable / Disable Elements ─────────────────────────
+  const globalEnableToggle = document.getElementById("global-enable-toggle");
+  const masterStatusPill   = document.getElementById("master-status-pill");
+  const pausedBannerEl     = document.getElementById("paused-banner");
+
   // ── Tab Navigation Elements ──────────────────────────────────
   const tabBtnPerm       = document.getElementById("tab-btn-permissions");
   const tabBtnTerms      = document.getElementById("tab-btn-terms");
@@ -25,10 +28,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // ── Tab 2: Terms & Policy Elements ───────────────────────────
   const cardRoot         = document.getElementById("card-root");
-  const settingsPanel    = document.getElementById("settings-panel");
-  const pastePanel       = document.getElementById("paste-panel");
-  const autoPromptToggle = document.getElementById("auto-prompt-toggle");
-  const settingsStatus   = document.getElementById("settings-status");
   const termsAnalyzeBtn  = document.getElementById("terms-analyze-btn");
 
   // ── Tab 3: Site Hygiene Elements ─────────────────────────────
@@ -348,7 +347,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           site_purpose: activeTabObj.title || "Current page",
           conditions: [],
           what_should_you_know: [],
-          missing_or_unclear: ["This page blocks extension access. Paste policy text above to analyze it."]
+          missing_or_unclear: ["This page blocks extension access and cannot be analyzed."]
         },
         {
           onContinue: () => window.close(),
@@ -391,50 +390,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   termsAnalyzeBtn.addEventListener("click", () => {
     termsInitialized = true;
     analyzeActiveTabTerms({ forceRefresh: true });
-  });
-
-  document.getElementById("toggle-settings-btn").addEventListener("click", () => {
-    settingsPanel.classList.toggle("hidden");
-    pastePanel.classList.add("hidden");
-  });
-
-  document.getElementById("paste-toggle-btn").addEventListener("click", () => {
-    pastePanel.classList.toggle("hidden");
-    settingsPanel.classList.add("hidden");
-  });
-
-  document.getElementById("save-settings-btn").addEventListener("click", async () => {
-    await chrome.storage.local.set({
-      [STORAGE_KEY_AUTO_PROMPT]: autoPromptToggle.checked
-    });
-    await sendMessageAsync({ type: "TERMS_CLEAR_CACHE" });
-    settingsStatus.textContent = "Saved";
-    setTimeout(() => {
-      settingsStatus.textContent = "";
-    }, 1800);
-    termsInitialized = true;
-    await analyzeActiveTabTerms({ forceRefresh: true });
-  });
-
-  document.getElementById("analyze-manual-btn").addEventListener("click", async () => {
-    const text = document.getElementById("manual-policy-text").value.trim();
-    const response = await sendMessageAsync({
-      type: "TERMS_ANALYZE_RAW_TEXT",
-      payload: {
-        text,
-        siteContext: {
-          title: activeTabObj?.title || "Pasted policy",
-          url: activeTabObj?.url || ""
-        }
-      }
-    });
-    if (response.ok && response.data) {
-      renderTermsCard(cardRoot, response.data.analysis, {
-        siteLabel: activeTabObj?.title || "Pasted policy",
-        onContinue: () => window.close(),
-        onGoBack: () => window.close()
-      });
-    }
   });
 
   // ── Tab 3: Site Hygiene Logic (DOM-safe via createElement/textContent) ──
@@ -665,6 +620,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  function renderMasterState(enabled) {
+    const isOn = enabled !== false;
+    globalEnableToggle.checked = isOn;
+    masterStatusPill.textContent = isOn ? "Active" : "Paused";
+    masterStatusPill.className = isOn ? "master-pill master-pill--on" : "master-pill master-pill--off";
+    pausedBannerEl.classList.toggle("hidden", isOn);
+  }
+
+  globalEnableToggle.addEventListener("change", async () => {
+    const enabled = globalEnableToggle.checked;
+    globalEnableToggle.disabled = true;
+    renderMasterState(enabled);
+    try {
+      await sendMessageAsync({ type: "PERM_GUARD_SET_ENABLED", enabled });
+    } finally {
+      globalEnableToggle.disabled = false;
+    }
+  });
+
   // ── Initial Load & Live Listeners ────────────────────────────
 
   const key = `tabEvents_${tabId}`;
@@ -672,11 +646,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   try {
     const [sessionData, localData] = await Promise.all([
       chrome.storage.session.get(key),
-      chrome.storage.local.get(["trustedDomains", STORAGE_KEY_AUTO_PROMPT])
+      chrome.storage.local.get(["trustedDomains", "extensionEnabled"])
     ]);
+    renderMasterState(localData.extensionEnabled);
     renderTrustedState(localData.trustedDomains);
     renderEvents(sessionData[key] || []);
-    autoPromptToggle.checked = Boolean(localData[STORAGE_KEY_AUTO_PROMPT]);
     loadHygieneState();
   } catch (err) {
     console.error("[PermissionGuard:Popup]", err);
@@ -687,11 +661,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (area === "session" && changes[key]) {
       renderEvents(changes[key].newValue || []);
     }
+    if (area === "local" && changes.extensionEnabled) {
+      renderMasterState(changes.extensionEnabled.newValue);
+    }
     if (area === "local" && changes.trustedDomains) {
       renderTrustedState(changes.trustedDomains.newValue);
-    }
-    if (area === "local" && changes[STORAGE_KEY_AUTO_PROMPT]) {
-      autoPromptToggle.checked = Boolean(changes[STORAGE_KEY_AUTO_PROMPT].newValue);
     }
     if (area === "local" && (changes.trackedSites || changes.hygieneSettings)) {
       loadHygieneState();

@@ -13,7 +13,17 @@ const LLM_API_URL = "http://localhost:4000/api/classify";
 const TERMS_API_URL = "http://localhost:4000/api/analyze-terms";
 const LLM_TIMEOUT_MS = 12000;
 const TRUSTED_DOMAINS_KEY = "trustedDomains";
+const EXTENSION_ENABLED_KEY = "extensionEnabled";
 const EXCESSIVE_THRESHOLD = 66;
+
+async function isExtensionEnabled() {
+  try {
+    const res = await chrome.storage.local.get(EXTENSION_ENABLED_KEY);
+    return res[EXTENSION_ENABLED_KEY] !== false;
+  } catch (_) {
+    return true;
+  }
+}
 
 const TRACKED_SITES_KEY = "trackedSites";
 const HYGIENE_SETTINGS_KEY = "hygieneSettings";
@@ -31,10 +41,45 @@ const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1"]);
 // Common two-part public suffixes for multi-level subdomain normalization
 const TWO_PART_SECOND_LEVELS = new Set(["co", "com", "org", "net", "gov", "edu", "ac"]);
 
+// First-party sister/asset domain groups (same vendor, should not trigger 3rd-party penalty)
+const RELATED_DOMAIN_GROUPS = [
+  ["claude.ai", "anthropic.com"],
+  ["google.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "youtube.com", "ytimg.com", "ggpht.com"],
+  ["github.com", "githubassets.com", "githubusercontent.com"],
+  ["x.com", "twitter.com", "twimg.com"],
+  ["facebook.com", "fbcdn.net", "instagram.com", "cdninstagram.com"],
+  ["microsoft.com", "live.com", "msftauth.net", "msecnd.net", "office.com", "office365.com"],
+  ["reddit.com", "redditstatic.com", "redd.it"],
+  ["discord.com", "discordapp.com", "discord.gg"],
+  ["mongodb.com", "mongodb.net"],
+  ["stripe.com", "stripecdn.com"],
+  ["apple.com", "cdn-apple.com", "icloud.com"]
+];
+
+const RELATED_DOMAIN_MAP = new Map();
+for (let i = 0; i < RELATED_DOMAIN_GROUPS.length; i++) {
+  for (const dom of RELATED_DOMAIN_GROUPS[i]) {
+    RELATED_DOMAIN_MAP.set(dom, i);
+  }
+}
+
+// Known anti-bot / captcha security providers (benign for passive permissions.query probes)
+const BENIGN_SECURITY_DOMAINS = new Set([
+  "hcaptcha.com",
+  "recaptcha.net",
+  "challenges.cloudflare.com",
+  "cloudflare.com",
+  "arkoselabs.com",
+  "funcaptcha.com",
+  "turnstile.com"
+]);
+
 // In-memory caches & concurrency guards (reset each service-worker wake cycle)
 let matrixCache = null;
 const tabStorageQueues = new Map();
 const inFlightLlmRequests = new Map();
+const recentTabEvents = new Map(); // `${tabId}|${api}|${initiatorRoot}` -> timestamp
+const TAB_EVENT_DEDUP_MS = 1500;
 const termsSessionCache = createSessionPolicyCache(chrome.storage.session);
 let hygieneStorageQueue = Promise.resolve();
 
@@ -78,7 +123,15 @@ function areDifferentOrigins(hostA, hostB) {
   if (LOCAL_HOSTS.has(a) || LOCAL_HOSTS.has(b)) {
     return a !== b;
   }
-  return registrableDomain(a) !== registrableDomain(b);
+  const rootA = registrableDomain(a);
+  const rootB = registrableDomain(b);
+  if (rootA === rootB) return false;
+  const groupA = RELATED_DOMAIN_MAP.get(rootA);
+  const groupB = RELATED_DOMAIN_MAP.get(rootB);
+  if (groupA !== undefined && groupA === groupB) {
+    return false;
+  }
+  return true;
 }
 
 function enqueueTabStorage(tabId, fn) {
@@ -203,7 +256,8 @@ const CATEGORY_KEYWORDS = [
     category: "Productivity",
     keywords: ["docs", "document", "sheet", "calendar", "task", "todo",
                "note", "project", "work", "office", "drive", "notion",
-               "trello", "jira", "confluence", "asana", "productivity"]
+               "trello", "jira", "confluence", "asana", "productivity",
+               "claude", "anthropic", "chatgpt", "openai", "copilot", "ai"]
   },
   {
     category: "Developer/Tools",
@@ -323,11 +377,33 @@ function computeScoreFromVerdict({
   permKey,
   noUserGesture,
   isThirdParty,
-  thirdPartyLabel
+  thirdPartyLabel,
+  isBenignSecurityProbe = false
 }) {
+  if (permKey === "permissions_query") {
+    // permissions.query is passive and read-only — never flag as Excessive or trigger HIGH alert
+    if (isBenignSecurityProbe) {
+      const { label: severity, color: severityColor } = getSeverity(0);
+      return {
+        score: 0,
+        severity,
+        severityColor,
+        reasons: [`Passive permission state check by security widget (${thirdPartyLabel})`]
+      };
+    }
+    const passiveScore = isThirdParty ? 25 : 0;
+    const reasons = [
+      isThirdParty
+        ? `Passive permission state check by 3rd-party: ${thirdPartyLabel} (+${passiveScore})`
+        : "Passive read-only permission state check"
+    ];
+    const { label: severity, color: severityColor } = getSeverity(passiveScore);
+    return { score: passiveScore, severity, severityColor, reasons };
+  }
+
   const isHighSensitivity = HIGH_SENSITIVITY_KEYS.has(permKey);
   const baseScore         = BASE_SCORES[verdict] ?? 25;
-  const gesturePenalty    = (noUserGesture && permKey !== "permissions_query") ? 20 : 0;
+  const gesturePenalty    = noUserGesture ? 20 : 0;
   const originPenalty     = isThirdParty ? 30 : 0;
   const sensitivityBonus  = (isHighSensitivity && baseScore > 0) ? 15 : 0;
   const score             = Math.min(100, baseScore + gesturePenalty + originPenalty + sensitivityBonus);
@@ -361,7 +437,9 @@ async function scoreEvent(event, matrix, senderTabUrl = "") {
 
   for (const { permKey } of perms) {
     const categoryMatrix    = matrix[category] || matrix["Unknown"] || {};
-    const matrixVerdict     = categoryMatrix[permKey] || "Conditional";
+    const matrixVerdict     = permKey === "permissions_query"
+      ? "Expected"
+      : (categoryMatrix[permKey] || "Conditional");
     const initiatorHostname = safeHostname(event.initiatorUrl);
 
     const scriptIsThirdParty = areDifferentOrigins(initiatorHostname, pageHostname);
@@ -375,6 +453,12 @@ async function scoreEvent(event, matrix, senderTabUrl = "") {
     const thirdPartyLabel = iframeIsThirdParty && !scriptIsThirdParty
       ? pageHostname
       : (initiatorHostname || pageHostname);
+    const thirdPartyRoot = registrableDomain(thirdPartyLabel);
+    const isBenignSecurityProbe = Boolean(
+      permKey === "permissions_query" &&
+      isThirdParty &&
+      (BENIGN_SECURITY_DOMAINS.has(thirdPartyRoot) || BENIGN_SECURITY_DOMAINS.has(thirdPartyLabel.toLowerCase()))
+    );
 
     const noUserGesture = !event.hasUserGesture;
     const baseScore     = BASE_SCORES[matrixVerdict] ?? 25;
@@ -388,10 +472,11 @@ async function scoreEvent(event, matrix, senderTabUrl = "") {
       permKey,
       noUserGesture,
       isThirdParty,
-      thirdPartyLabel
+      thirdPartyLabel,
+      isBenignSecurityProbe
     });
 
-    const needsLlmVerification = matrixVerdict !== "Expected";
+    const needsLlmVerification = permKey !== "permissions_query" && matrixVerdict !== "Expected";
 
     const result = {
       permKey,
@@ -401,7 +486,7 @@ async function scoreEvent(event, matrix, senderTabUrl = "") {
       severity: computed.severity,
       severityColor: computed.severityColor,
       reasons: computed.reasons,
-      isThirdParty,
+      isThirdParty: isBenignSecurityProbe ? false : isThirdParty,
       thirdPartyLabel,
       needsLlmVerification,
       llmStatus: needsLlmVerification ? "pending" : null
@@ -583,6 +668,12 @@ async function runLayer3Verification(tabId, eventId, event, scoreResult, senderT
 async function updateBadge(tabId) {
   const key = `tabEvents_${tabId}`;
   try {
+    if (!(await isExtensionEnabled())) {
+      await chrome.action.setBadgeText({ text: "OFF", tabId });
+      await chrome.action.setBadgeBackgroundColor({ color: "#64748b", tabId });
+      return;
+    }
+
     const result = await chrome.storage.session.get(key);
     const events = result[key] || [];
 
@@ -612,6 +703,13 @@ async function updateBadge(tabId) {
 
 // ── Terms & Conditions Analyzer Helpers ────────────────────────────────
 
+const LIKELY_POLICY_URL_RE = /\/(?:privacy|terms|legal|policy|policies|tos|conditions|cookies?|gdpr|eula)/i;
+
+function isLikelyPolicyUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return false;
+  return LIKELY_POLICY_URL_RE.test(urlStr) && !isAuthPageUrl(urlStr);
+}
+
 function hasUsableClauses(text) {
   if (!text) return false;
   return filterRelevantClauses(text).clauses.length >= 1;
@@ -625,6 +723,11 @@ async function fetchPolicyViaWorker(url) {
   });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
+  }
+  if (response.url && isAuthPageUrl(response.url) && !isLikelyPolicyUrl(response.url)) {
+    const err = new Error("Redirected to login page");
+    err.isLoginRedirect = true;
+    throw err;
   }
   const html = await response.text();
   return extractTextFromHtml(html);
@@ -671,12 +774,26 @@ async function fetchRenderedPolicyInBackgroundTab(url) {
 
     await delay(900);
 
+    const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+    const finalUrl = currentTab?.url || url;
+    if (isAuthPageUrl(finalUrl) && !isLikelyPolicyUrl(finalUrl)) {
+      return { text: "", blockedByBotGate: false };
+    }
+
     const results = await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => (document.body ? document.body.innerText : "")
+      func: () => ({
+        text: document.body ? document.body.innerText : "",
+        hasLoginInput: Boolean(document.querySelector('input[type="password"], input[type="email"]'))
+      })
     });
 
-    const text = (results?.[0]?.result || "").trim();
+    const pageData = results?.[0]?.result || {};
+    if (pageData.hasLoginInput && !isLikelyPolicyUrl(finalUrl)) {
+      return { text: "", blockedByBotGate: false };
+    }
+
+    const text = (pageData.text || "").trim();
     if (BOT_GATE_REGEX.test(text) && !hasUsableClauses(text)) {
       return { text: "", blockedByBotGate: true };
     }
@@ -698,62 +815,96 @@ function buildTermsFallbackCandidates(siteContext, policyLinks) {
   }
   const origin = getNormalizedOrigin(siteContext);
   if (!origin) return [];
-  return [
+
+  const candidates = [
     { url: `${origin}/privacy`, label: "Privacy Policy", type: "privacy" },
     { url: `${origin}/privacy-policy`, label: "Privacy Policy", type: "privacy" },
     { url: `${origin}/policies/privacy-policy`, label: "Privacy Policy", type: "privacy" },
     { url: `${origin}/terms`, label: "Terms of Service", type: "terms" }
   ];
+
+  // For subdomain portals (e.g. account.mongodb.com), also check root/www legal & privacy paths
+  const host = safeHostname(origin);
+  const root = registrableDomain(host);
+  if (root && host && host !== root && !isLocalHost(host)) {
+    candidates.push(
+      { url: `https://www.${root}/legal/privacy-policy`, label: "Privacy Policy", type: "privacy" },
+      { url: `https://www.${root}/privacy-policy`, label: "Privacy Policy", type: "privacy" },
+      { url: `https://www.${root}/privacy`, label: "Privacy Policy", type: "privacy" },
+      { url: `https://${root}/privacy`, label: "Privacy Policy", type: "privacy" }
+    );
+  }
+
+  return candidates;
 }
 
 async function resolvePolicyText(scanPayload, candidates) {
-  const { siteContext = {}, inlineText = "", tabId = null } = scanPayload || {};
-  let resolvedPolicyUrl = candidates[0]?.url || siteContext.url || "";
+  const { siteContext = {}, policyLinks = [], inlineText = "", tabId = null } = scanPayload || {};
+  const hasExplicitLinks = Array.isArray(policyLinks) && policyLinks.length > 0;
+  let resolvedPolicyUrl = hasExplicitLinks ? policyLinks[0].url : "";
 
   if (inlineText && hasUsableClauses(inlineText)) {
+    const pageUrl = siteContext.url || "";
+    const bestInlineUrl = isLikelyPolicyUrl(pageUrl)
+      ? pageUrl
+      : (hasExplicitLinks ? policyLinks[0].url : "");
     return {
       policyText: inlineText,
-      resolvedPolicyUrl: siteContext.url || resolvedPolicyUrl,
+      resolvedPolicyUrl: bestInlineUrl,
       blockedByBotGate: false
     };
   }
 
   let blockedByBotGate = false;
   const origin = getNormalizedOrigin(siteContext);
+  const nonRedirectLinks = [];
 
-  for (const link of candidates.slice(0, 3)) {
+  // Pass 1: Fast worker & same-origin fetches across candidates
+  for (const link of candidates.slice(0, 8)) {
+    let redirectedToLogin = false;
     try {
       const workerText = await fetchPolicyViaWorker(link.url);
       if (hasUsableClauses(workerText)) {
         return { policyText: workerText, resolvedPolicyUrl: link.url, blockedByBotGate: false };
       }
-    } catch {
-      // Continue to same-origin or rendered tab fallback
+    } catch (err) {
+      if (err?.isLoginRedirect) {
+        redirectedToLogin = true;
+      }
     }
 
-    if (tabId && origin && link.url.toLowerCase().startsWith(origin)) {
+    if (!redirectedToLogin && tabId && origin && link.url.toLowerCase().startsWith(origin)) {
       try {
         const sameOriginText = await fetchPolicyViaContentScript(tabId, link.url);
         if (hasUsableClauses(sameOriginText)) {
           return { policyText: sameOriginText, resolvedPolicyUrl: link.url, blockedByBotGate: false };
         }
       } catch {
-        // Continue to rendered tab fallback
+        // Defer to rendered tab pass if explicit link
       }
     }
 
-    try {
-      const rendered = await fetchRenderedPolicyInBackgroundTab(link.url);
-      if (rendered.blockedByBotGate) {
-        blockedByBotGate = true;
-        resolvedPolicyUrl = link.url;
-        continue;
+    if (!redirectedToLogin) {
+      nonRedirectLinks.push(link);
+    }
+  }
+
+  // Pass 2: Rendered background tab fallback only for explicitly discovered links
+  if (hasExplicitLinks) {
+    for (const link of nonRedirectLinks.slice(0, 2)) {
+      try {
+        const rendered = await fetchRenderedPolicyInBackgroundTab(link.url);
+        if (rendered.blockedByBotGate) {
+          blockedByBotGate = true;
+          resolvedPolicyUrl = link.url;
+          continue;
+        }
+        if (hasUsableClauses(rendered.text)) {
+          return { policyText: rendered.text, resolvedPolicyUrl: link.url, blockedByBotGate: false };
+        }
+      } catch {
+        // Try next candidate
       }
-      if (hasUsableClauses(rendered.text)) {
-        return { policyText: rendered.text, resolvedPolicyUrl: link.url, blockedByBotGate: false };
-      }
-    } catch {
-      // Try next candidate
     }
   }
 
@@ -794,9 +945,13 @@ async function runTermsAnalysisFromScan(scanPayload) {
         analysis.missing_or_unclear = [
           'This site uses anti-bot protection on its policy page. Click "View full policy" below to open it directly, then analyze on that tab.'
         ];
-      } else if (analysis.status === "unavailable" && candidates.length > 0 && !policyText) {
+      } else if (analysis.status === "unavailable" && resolvedPolicyUrl && !policyText) {
         analysis.missing_or_unclear = [
-          'P.R.I.S.M. found a policy link but could not read its text automatically. Click "View full policy" below or paste the policy text.'
+          'P.R.I.S.M. found a policy link but could not read its text automatically. Click "View full policy" below to open it directly.'
+        ];
+      } else if (analysis.status === "unavailable" && !policyText) {
+        analysis.missing_or_unclear = [
+          "No Privacy Policy or Terms page was found on this screen."
         ];
       }
 
@@ -857,6 +1012,14 @@ function recordAuthFlow(urlOrHost) {
   const root = registrableDomain(host);
   if (root) {
     recentAuthFlows.set(root, Date.now());
+  }
+}
+
+function clearAuthFlow(urlOrHost) {
+  const host = urlOrHost?.includes("://") ? safeHostname(urlOrHost) : String(urlOrHost || "");
+  const root = registrableDomain(host);
+  if (root) {
+    recentAuthFlows.delete(root);
   }
 }
 
@@ -1093,6 +1256,86 @@ async function removeTrackedSite(origin) {
   });
 }
 
+const PASSIVE_CHECKABLE_PERMS = new Set(["geolocation", "notifications", "camera", "microphone"]);
+
+async function removePermissionsFromTrackedSite(origin, permsToRemove = []) {
+  if (!origin || !Array.isArray(permsToRemove) || permsToRemove.length === 0) return null;
+  const removeSet = new Set(permsToRemove.map((p) => String(p || "").trim().toLowerCase()));
+
+  return enqueueHygieneStorage(async () => {
+    const { trackedSites, hygieneSettings } = await readHygieneState();
+    const existing = trackedSites[origin];
+    if (!existing) return null;
+
+    const remaining = (existing.permissions || []).filter((p) => !removeSet.has(p));
+    if (remaining.length === 0) {
+      delete trackedSites[origin];
+    } else if (remaining.length !== (existing.permissions || []).length) {
+      trackedSites[origin] = {
+        ...existing,
+        permissions: remaining
+      };
+    } else {
+      return trackedSites[origin];
+    }
+
+    await chrome.storage.local.set({ [TRACKED_SITES_KEY]: trackedSites });
+    return trackedSites[origin] || null;
+  });
+}
+
+const cookieRecheckTimers = new Map(); // origin -> timeoutId
+
+chrome.cookies?.onChanged?.addListener((changeInfo) => {
+  if (!changeInfo?.removed || changeInfo.cause === "overwrite") return;
+  const cookie = changeInfo.cookie;
+  if (!cookie?.name || COOKIE_IGNORE_RE.test(cookie.name)) return;
+
+  const isAuthRelatedCookie =
+    STRONG_AUTH_COOKIE_RE.test(cookie.name) ||
+    GENERIC_SESSION_COOKIE_RE.test(cookie.name) ||
+    Boolean(cookie.httpOnly);
+  if (!isAuthRelatedCookie) return;
+
+  const cookieHost = String(cookie.domain || "").replace(/^\./, "").toLowerCase();
+  const cookieRoot = registrableDomain(cookieHost);
+  if (!cookieRoot) return;
+
+  readHygieneState()
+    .then(({ trackedSites }) => {
+      for (const site of Object.values(trackedSites || {})) {
+        if (!site?.origin || !Array.isArray(site.permissions) || !site.permissions.includes("logged_in")) {
+          continue;
+        }
+        const siteRoot = registrableDomain(site.hostname || safeHostname(site.origin));
+        if (siteRoot !== cookieRoot) continue;
+
+        if (cookieRecheckTimers.has(site.origin)) {
+          clearTimeout(cookieRecheckTimers.get(site.origin));
+        }
+
+        const timer = setTimeout(() => {
+          cookieRecheckTimers.delete(site.origin);
+          detectAuthenticatedLogin({
+            url: site.origin,
+            hostname: site.hostname || safeHostname(site.origin),
+            loginSignals: {}
+          })
+            .then((stillLoggedIn) => {
+              if (!stillLoggedIn) {
+                clearAuthFlow(site.hostname || site.origin);
+                return removePermissionsFromTrackedSite(site.origin, ["logged_in"]);
+              }
+            })
+            .catch(() => {});
+        }, 400);
+
+        cookieRecheckTimers.set(site.origin, timer);
+      }
+    })
+    .catch(() => {});
+});
+
 function openSiteSettings(origin) {
   if (!origin) return Promise.resolve();
   return chrome.tabs.create({
@@ -1162,17 +1405,47 @@ async function ensureHygieneAlarm() {
   }
 }
 
+async function syncGlobalBadgeState() {
+  const enabled = await isExtensionEnabled();
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  if (!enabled) {
+    await chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
+    await chrome.action.setBadgeBackgroundColor({ color: "#64748b" }).catch(() => {});
+    for (const tab of tabs) {
+      if (tab.id != null) {
+        chrome.action.setBadgeText({ text: "OFF", tabId: tab.id }).catch(() => {});
+        chrome.action.setBadgeBackgroundColor({ color: "#64748b", tabId: tab.id }).catch(() => {});
+        chrome.tabs.sendMessage(tab.id, { type: "PERM_GUARD_DISMISS_BANNER" }).catch(() => {});
+      }
+    }
+  } else {
+    await chrome.action.setBadgeText({ text: "" }).catch(() => {});
+    for (const tab of tabs) {
+      if (tab.id != null) {
+        updateBadge(tab.id).catch(() => {});
+      }
+    }
+  }
+  return enabled;
+}
+
 chrome.runtime.onInstalled?.addListener(() => {
   ensureHygieneAlarm();
+  syncGlobalBadgeState().catch(() => {});
 });
 
 chrome.runtime.onStartup?.addListener(() => {
   ensureHygieneAlarm();
+  syncGlobalBadgeState().catch(() => {});
 });
 
 chrome.alarms?.onAlarm?.addListener((alarm) => {
   if (alarm?.name === HYGIENE_ALARM_NAME) {
-    checkStaleSites({ forceNotify: false }).catch(() => {});
+    isExtensionEnabled()
+      .then((enabled) => {
+        if (enabled) return checkStaleSites({ forceNotify: false });
+      })
+      .catch(() => {});
   }
 });
 
@@ -1215,6 +1488,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  // Global Master Enable / Disable switch
+  if (message.type === "PERM_GUARD_SET_ENABLED") {
+    const enabled = Boolean(message.enabled);
+    chrome.storage.local
+      .set({ [EXTENSION_ENABLED_KEY]: enabled })
+      .then(() => syncGlobalBadgeState())
+      .then(() => sendResponse({ ok: true, enabled }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
   // Phase 2–6 permission events
   if (message.type === "PERM_GUARD_EVENT") {
     const tabId = sender.tab?.id;
@@ -1224,11 +1508,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     const event = message.data;
+
+    // Cross-frame per-tab deduplication (prevents duplicate iframe widgets flooding events)
+    const initHost = safeHostname(event?.initiatorUrl || event?.pageUrl);
+    const tabDedupKey = `${tabId}|${event?.api || ""}|${registrableDomain(initHost)}`;
+    const nowTs = Date.now();
+    const prevTabTs = recentTabEvents.get(tabDedupKey);
+    if (prevTabTs && nowTs - prevTabTs < TAB_EVENT_DEDUP_MS) {
+      sendResponse({ ok: true, deduplicated: true });
+      return false;
+    }
+    if (recentTabEvents.size > 300) {
+      recentTabEvents.clear();
+    }
+    recentTabEvents.set(tabDedupKey, nowTs);
+
     const eventId = crypto.randomUUID();
     const senderTabUrl = sender.tab?.url || "";
 
     (async () => {
       try {
+        if (!(await isExtensionEnabled())) {
+          sendResponse({ ok: true, paused: true });
+          return;
+        }
         const matrix        = await loadMatrix();
         const scoreResult   = await scoreEvent(event, matrix, senderTabUrl);
         const enrichedEvent = Object.assign({ id: eventId }, event, scoreResult);
@@ -1345,25 +1648,61 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   // Site Hygiene (Unused Site Permission & Login Reminders) handlers
   if (message.type === "PERM_GUARD_LOGIN_ATTEMPT") {
-    recordAuthFlow(message.hostname || message.origin || message.url);
-    sendResponse({ ok: true });
-    return false;
+    isExtensionEnabled()
+      .then((enabled) => {
+        if (enabled) recordAuthFlow(message.hostname || message.origin || message.url);
+        sendResponse({ ok: true, paused: !enabled });
+      })
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (message.type === "PERM_GUARD_LOGOUT_EVENT") {
+    const targetHost = message.hostname || safeHostname(message.origin || message.url);
+    isExtensionEnabled()
+      .then((enabled) => {
+        if (!enabled) return { ok: true, paused: true };
+        clearAuthFlow(targetHost);
+        return removePermissionsFromTrackedSite(message.origin, ["logged_in"]).then(() => ({ ok: true }));
+      })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
   }
 
   if (message.type === "PERM_GUARD_GRANTED_SNAPSHOT") {
-    const perms = Array.isArray(message.grantedPermissions) ? [...message.grantedPermissions] : [];
+    const grantedSet = new Set(
+      (Array.isArray(message.grantedPermissions) ? message.grantedPermissions : [])
+        .map((p) => String(p || "").trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const perms = [...grantedSet];
     const targetUrl = message.url || sender.tab?.url || message.origin || "";
     const targetHost = message.hostname || safeHostname(targetUrl);
+    const loginSignals = message.loginSignals || {};
 
     (async () => {
+      if (!(await isExtensionEnabled())) {
+        return { ok: true, paused: true };
+      }
       const isLoggedIn = await detectAuthenticatedLogin({
         url: targetUrl,
         hostname: targetHost,
-        loginSignals: message.loginSignals || {}
+        loginSignals
       });
       if (isLoggedIn) {
         perms.push("logged_in");
+      } else if (message.isFollowUp || loginSignals.hasPasswordField || loginSignals.isAuthPage) {
+        await removePermissionsFromTrackedSite(message.origin, ["logged_in"]);
       }
+
+      if (message.checkedPermissionsApi && message.isFollowUp) {
+        const revokedPassive = [...PASSIVE_CHECKABLE_PERMS].filter((p) => !grantedSet.has(p));
+        if (revokedPassive.length > 0) {
+          await removePermissionsFromTrackedSite(message.origin, revokedPassive);
+        }
+      }
+
       if (perms.length === 0) {
         return { ok: true, skipped: true };
       }
@@ -1383,6 +1722,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const targetTabId = message.tabId;
     const targetUrl = message.url || "";
     (async () => {
+      if (!(await isExtensionEnabled())) {
+        return { ok: true, paused: true };
+      }
       const parsed = parseHttpOrigin(targetUrl);
       if (!parsed) return { ok: true, skipped: true };
 
@@ -1538,25 +1880,34 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     enqueueTabStorage(tabId, () =>
       Promise.all([
         chrome.storage.session.remove(`tabEvents_${tabId}`),
-        chrome.action.setBadgeText({ text: "", tabId })
+        isExtensionEnabled().then((enabled) =>
+          chrome.action.setBadgeText({ text: enabled ? "" : "OFF", tabId })
+        )
       ])
     ).catch(() => {});
     console.log(`[PermissionGuard:BG] Cleared events for navigating tab ${tabId}`);
   } else if (changeInfo.status === "complete" && tab?.url) {
-    if (isAuthPageUrl(tab.url)) {
-      recordAuthFlow(tab.url);
-    }
-    refreshTrackedSiteVisit(tab.url).catch(() => {});
+    isExtensionEnabled()
+      .then((enabled) => {
+        if (!enabled) return;
+        if (isAuthPageUrl(tab.url)) {
+          recordAuthFlow(tab.url);
+        }
+        return refreshTrackedSiteVisit(tab.url);
+      })
+      .catch(() => {});
   }
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
-  chrome.tabs
-    .get(tabId)
-    .then((tab) => {
-      if (tab?.url) {
-        return refreshTrackedSiteVisit(tab.url);
-      }
+  isExtensionEnabled()
+    .then((enabled) => {
+      if (!enabled) return;
+      return chrome.tabs.get(tabId).then((tab) => {
+        if (tab?.url) {
+          return refreshTrackedSiteVisit(tab.url);
+        }
+      });
     })
     .catch(() => {});
 });

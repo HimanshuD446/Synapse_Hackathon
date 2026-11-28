@@ -10,6 +10,18 @@
 <body>
   <div class="popup-wrap">
 
+    <!-- ── Master Enable / Disable Bar ───────────────────────── -->
+    <div class="master-bar">
+      <div class="master-brand">
+        <span class="pg-logo" title="P.R.I.S.M. — Permission &amp; Risk Intelligence Security Monitor">🛡 P.R.I.S.M.</span>
+        <span id="master-status-pill" class="master-pill master-pill--on">Active</span>
+      </div>
+      <label class="switch" title="Enable or pause P.R.I.S.M. protection">
+        <input id="global-enable-toggle" type="checkbox" checked aria-label="Enable P.R.I.S.M. protection" />
+        <span class="switch-slider"></span>
+      </label>
+    </div>
+
     <!-- ── Top Dashboard Tabs ────────────────────────────────── -->
     <nav class="dash-tabs" role="tablist" aria-label="P.R.I.S.M. views">
       <button
@@ -44,11 +56,15 @@
       </button>
     </nav>
 
+    <div id="paused-banner" class="paused-banner hidden">
+      P.R.I.S.M. protection is paused. Turn the switch back on above to resume monitoring, warnings, and reminders.
+    </div>
+
     <!-- ── Tab 1: Permissions Dashboard ──────────────────────── -->
     <section id="panel-permissions" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-permissions">
       <header class="pg-header">
         <div class="pg-header-top">
-          <span class="pg-logo" title="P.R.I.S.M. — Permission &amp; Risk Intelligence Security Monitor">🛡 P.R.I.S.M.</span>
+          <span class="pg-logo" title="P.R.I.S.M. — Permission &amp; Risk Intelligence Security Monitor">Permission Audit</span>
           <span id="hdr-score-pill" class="score-pill score-pill--safe hidden">Safe</span>
         </div>
         <div class="pg-header-meta">
@@ -71,30 +87,7 @@
     <section id="panel-terms" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-terms">
       <div class="terms-toolbar">
         <button type="button" id="terms-analyze-btn" class="hdr-btn hdr-btn--primary">Analyze Page</button>
-        <button type="button" id="paste-toggle-btn" class="hdr-btn">Paste policy text</button>
-        <button type="button" id="toggle-settings-btn" class="hdr-btn">Settings</button>
       </div>
-
-      <section id="paste-panel" class="sg-panel hidden" aria-label="Analyze pasted policy">
-        <textarea id="manual-policy-text" rows="4" placeholder="Paste Terms & Conditions or Privacy Policy text here..."></textarea>
-        <button type="button" id="analyze-manual-btn" class="sg-btn sg-btn-primary">Analyze pasted text</button>
-      </section>
-
-      <section id="settings-panel" class="sg-panel hidden" aria-label="Terms Analyzer settings">
-        <p class="sg-backend-note">
-          AI clause analysis uses your P.R.I.S.M. backend (<code>localhost:4000</code>) and automatically falls back to the offline local analyzer when unavailable.
-        </p>
-
-        <label class="sg-checkbox-row">
-          <input id="auto-prompt-toggle" type="checkbox" />
-          <span>Show brief automatically when checking "I agree to Terms"</span>
-        </label>
-
-        <div class="sg-settings-actions">
-          <button type="button" id="save-settings-btn" class="sg-btn sg-btn-primary">Save</button>
-          <span id="settings-status" class="sg-status-msg"></span>
-        </div>
-      </section>
 
       <div id="card-root">
         <div class="sg-loading">Click <strong>Analyze Page</strong> or wait while reading terms &amp; privacy policy…</div>

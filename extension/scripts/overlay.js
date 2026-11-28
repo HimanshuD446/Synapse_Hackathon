@@ -15,7 +15,22 @@
   let timerStartedAt = 0;
   let remainingMs = AUTO_DISMISS_MS;
   let isHovered = false;
+  let extensionEnabled = true;
   const userDismissedIds = new Set();
+
+  try {
+    chrome.storage?.local?.get(["extensionEnabled"]).then((res) => {
+      extensionEnabled = res?.extensionEnabled !== false;
+      if (!extensionEnabled) removeBanner();
+    }).catch(() => {});
+
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === "local" && changes.extensionEnabled) {
+        extensionEnabled = changes.extensionEnabled.newValue !== false;
+        if (!extensionEnabled) removeBanner();
+      }
+    });
+  } catch (_) {}
 
   const OVERLAY_CSS = `
     :host {
@@ -385,6 +400,7 @@
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message?.type === "PERM_GUARD_SHOW_BANNER") {
+      if (!extensionEnabled) return false;
       showBanner(message.event);
       return false;
     }
