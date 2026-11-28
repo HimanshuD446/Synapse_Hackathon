@@ -179,6 +179,32 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  function getFriendlyApiLabel(evt) {
+    const api = evt?.api || "";
+    const details = evt?.details || {};
+    switch (api) {
+      case "permissions.query": {
+        const target = details.name && details.name !== "unknown" ? ` (${details.name})` : "";
+        return `Permission Status Check${target}`;
+      }
+      case "mediaDevices.getUserMedia":
+        if (details.video && details.audio) return "Camera & Microphone Access";
+        if (details.audio) return "Microphone Access";
+        return "Camera Access";
+      case "geolocation.getCurrentPosition":
+        return "Location Access";
+      case "geolocation.watchPosition":
+        return "Continuous Location Tracking";
+      case "Notification.requestPermission":
+        return "Notification Permission";
+      case "clipboard.readText":
+      case "clipboard.read":
+        return "Clipboard Read Access";
+      default:
+        return "Browser Permission Request";
+    }
+  }
+
   function renderEvents(events) {
     renderHeader(events);
 
@@ -212,9 +238,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         ? `"${escHtml(evt.lastClicked.text)}" &lt;${escHtml(evt.lastClicked.tag)}&gt; ${evt.lastClicked.msAgo}ms ago`
         : "<em>none</em>";
 
+      const friendlyApi = getFriendlyApiLabel(evt);
+
       card.innerHTML = `
         <div class="event-header">
-          <span class="event-api">${escHtml(evt.api)}</span>
+          <div class="event-title-wrap">
+            <span class="event-friendly">${escHtml(friendlyApi)}</span>
+            <span class="event-api">${escHtml(evt.api)}</span>
+          </div>
           <div class="event-badges">
             ${aiChipHtml}
             <span class="score-pill score-pill--${cls}">${escHtml(String(score))} · ${escHtml(severity)}</span>
