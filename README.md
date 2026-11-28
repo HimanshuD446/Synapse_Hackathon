@@ -179,52 +179,6 @@ flowchart TD
 
 ---
 
-## Setup & Running Locally
-
-### 1. Configure & Start the Backend
-```powershell
-cd backend
-npm install
-copy .env.example .env
-```
-
-Edit `backend/.env` with your API key(s):
-```env
-GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-3.8-flash
-GEMINI_MAX_RETRIES=3
-
-# Optional fallback: supports xAI Grok or Groq (keys starting with gsk_)
-GROK_API_KEY=your_grok_api_key_here
-# GROK_MODEL=openai/gpt-oss-20b
-
-PORT=4000
-MOCK_LLM=false
-```
-> Set `MOCK_LLM=true` to test full AI flows offline without spending API quota.
-
-Start the backend server:
-```powershell
-cd backend
-npm start
-```
-Verify health at `http://localhost:4000/health`.
-
-### 2. Load the Chrome Extension
-1. Open Chrome and navigate to `chrome://extensions`.
-2. Enable **Developer mode** (top right).
-3. Click **Load unpacked** and select the `extension/` folder.
-4. Pin **P.R.I.S.M.** to the toolbar.
-
-### 3. Run the Local Test Site (Optional)
-```powershell
-npx serve test-site -l 3000
-```
-- `http://localhost:3000` — Permission Guard & third-party iframe tests (`third-party-widget.html`).
-- `http://localhost:3000/terms-demo.html` — Terms & Policy Analyzer demo page.
-
----
-
 ## Running Tests
 
 From the project root:
